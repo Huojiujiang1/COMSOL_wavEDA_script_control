@@ -1,0 +1,32 @@
+# COMSOL 模型文件 (太大, 用 build 脚本重建)
+*.mph
+*.mph.lock
+
+# MATLAB 自动文件
+*.asv
+*.m~*
+
+# 编译产物
+*.class
+
+# 系统文件
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 临时文件
+*.tmp
+temp_*.*
+~$*
+
+# 数据导出
+*.txt
+*.csv
+*.mat
+!requirements.txt
+
+# 图片 (截图等非源码)
+*.png
+*.jpg
+*.jpeg
+*.bmp
