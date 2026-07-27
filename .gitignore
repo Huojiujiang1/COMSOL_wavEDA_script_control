@@ -1,32 +1,42 @@
-# COMSOL 模型文件 (太大, 用 build 脚本重建)
+# COMSOL 模型文件 (非常大, 几百MB~几GB)
 *.mph
 *.mph.lock
 
-# MATLAB 自动文件
+# WavEDA 二进制仿真数据
+*.bin
+*.msh
+*.wmesh
+*.brep
+
+# WavEDA 结果目录
+result/
+userdata/
+tmp/
+
+# 锁文件
+*.lock
+
+# MATLAB 临时文件
 *.asv
-*.m~*
+*.m~
+*.mat
 
-# 编译产物
-*.class
+# Python
+__pycache__/
+*.pyc
 
-# 系统文件
+# OS
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# 编译产物
+*.class
 
 # 临时文件
 *.tmp
 temp_*.*
 ~$*
 
-# 数据导出
-*.txt
-*.csv
-*.mat
-!requirements.txt
-
-# 图片 (截图等非源码)
-*.png
-*.jpg
-*.jpeg
-*.bmp
+# 新建文件夹
+新建文件夹*/
