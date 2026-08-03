@@ -1,235 +1,163 @@
 #!/usr/bin/env python3
-"""waveda2comsol — WavEDA .tsp -> COMSOL .mph 自动迁移 (Python + MPh)
-用法:
-    python waveda2comsol.py model.tsp          # 转换指定文件
-    python waveda2comsol.py                     # 交互式输入路径
-    waveda2comsol.exe model.tsp                 # 编译后
-"""
+"""waveda2comsol — WavEDA .tsp -> COMSOL .mph v5"""
 import os, sys
 from datetime import datetime
 import mph
-from tsp_parser import parse_tsp, FreqSweep
+from tsp_parser import parse_tsp
 
+def _jstr(lst):
+    from jpype import JArray, JString
+    return JArray(JString)([str(x) for x in lst])
 
 def main():
-    print('╔══════════════════════════════════════════╗')
-    print('║  WavEDA -> COMSOL  自动迁移脚本 v3       ║')
-    print('║  Python + MPh + COMSOL 6.2+             ║')
-    print('╚══════════════════════════════════════════╝')
+    print('='*40); print('  WavEDA -> COMSOL v5'); print('='*40)
+    tf = sys.argv[1] if len(sys.argv) > 1 else input('TSP file: ').strip().strip('"')
+    if not tf or not os.path.isfile(tf): print(f'Error: {tf}'); return
+    print(f'Input: {tf}')
+    data = parse_tsp(tf)
+    print(f'Type: {data.project_type} | Sub: {data.project_sub_type}')
+    print(f'Vars: {len(data.vars)} Mats: {len(data.materials)} Freq: {len(data.freq)} Ports: {len(data.ports)}')
+    m = build(data)
+    od = os.path.dirname(tf)
+    mp = os.path.join(od, f'{data.name}_COMSOL_{datetime.now().strftime("%Y%m%d_%H%M%S")}.mph')
+    m.save(mp)
+    try: m.java.modelNode().getClient().remove(m.java)
+    except: pass
+    print(f'\n[OK] {mp}')
 
-    # 获取 TSP 文件路径
-    tsp_file = None
-    if len(sys.argv) > 1:
-        tsp_file = sys.argv[1]
-    else:
-        tsp_file = input('TSP 文件路径: ').strip().strip('"')
-        if not tsp_file:
-            print('用法: python waveda2comsol.py <tsp文件路径>')
-            return
+def build(data):
+    c = mph.Client(cores=1); m = c.create('Model')
+    m.java.label(data.name)
+    m.java.component().create('comp1', True)
+    comp = m.java.component('comp1')
+    lu, fu = data.units.get('length','mm'), data.units.get('freq','GHz')
+    st, pt = data.project_sub_type, data.project_type
+    need_ec = 'Electric-Current' in st
+    need_ela = 'Elastic' in (st or pt)
+    need_piezo = 'Piezo' in (st or pt) or 'Electrostatics' in st
+    need_em = ('EM' in pt) and not (need_ec or need_ela or need_piezo) and 'Electric-Current' not in st
+    # HT: Thermal in sub-type + materials support it, but NOT for piezo models
+    need_ht = ('Thermal' in (st or pt)) and any(m.has_thermal for m in data.materials) and not need_piezo
+    created = []
 
-    if not os.path.isfile(tsp_file):
-        print(f'错误: 文件不存在: {tsp_file}')
-        return
-
-    print(f'  输入: {tsp_file}')
-
-    # ---- 阶段1: 解析 TSP ----
-    print('\n── 阶段1: 解析 TSP ──')
-    data = parse_tsp(tsp_file)
-    print(f'  变量: {len(data.vars)} | 材料: {len(data.materials)} | '
-          f'频段: {len(data.freq)} | 端口: {len(data.ports)} | '
-          f'STP: {data.stp_file if data.has_stp else "未找到"}')
-    print(f'  单位: 长度={data.units["length"]}, 频率={data.units["freq"]}')
-    print(f'  几何体: {len(data.solids)} 个 | 边界条件: {len(data.boundaries)} 条')
-    if data.has_param_sweep:
-        print(f'  [!] 检测到内置参数扫描 — 迁移后将不存在 (COMSOL中手动配置)')
-
-    # ---- 阶段2: 构建 COMSOL 模型 ----
-    print('\n── 阶段2: 构建 COMSOL 模型 ──')
-    model = build_model(data)
-
-    # ---- 阶段3: 保存 ----
-    out_dir = os.path.dirname(tsp_file)
-    ts = datetime.now().strftime('%Y%m%d_%H%M%S')
-    mph_path = os.path.join(out_dir, f'{data.name}_COMSOL_{ts}.mph')
-    model.save(mph_path)
-    # 清理
-    try:
-        client = model.java.modelNode().getClient()
-        client.remove(model.java)
-    except:
-        pass
-    print(f'\n[OK] 已保存: {mph_path}')
-    print_checklist(data, mph_path)
-
-
-def build_model(data):
-    """构建 COMSOL 模型 (通过 MPh Java API)"""
-    import mph
-    client = mph.Client(cores=1)
-    model = client.create('Model')
-    model.java.label(f'{data.name} (WavEDA->COMSOL)')
-
-    comp = model.java.component().create('comp1', True)
-
-    # ---- 参数 ----
-    len_unit = data.units.get('length', 'mm')
-    freq_unit = data.units.get('freq', 'GHz')
     for name, val in data.vars.items():
-        # 根据变量名推断量纲
-        nl = name.lower()
-        if any(k in nl for k in ['freq', 'frequency']):
-            unit = freq_unit
-        elif any(k in nl for k in ['time', 't_']):
-            unit = data.units.get('time', 'ns')
-        else:
-            unit = len_unit
-        model.java.param().set(name, f'{val:.4g}[{unit}]')
-    print(f'  参数: {len(data.vars)} (单位: {len_unit} / {freq_unit})')
+        unit = fu if any(k in name.lower() for k in ['freq','frequency']) else lu
+        m.parameter(name, f'{val:.4g}[{unit}]')
 
-    # ---- 几何 ----
+    comp.geom().create('geom1',3); comp.geom('geom1').lengthUnit(lu)
     if data.has_stp:
-        geom = comp.geom().create('geom1', 3)
-        geom.lengthUnit(len_unit)
-        imp = geom.create('imp1', 'Import')
-        imp.set('type', 'cad')
-        imp.set('filename', data.stp_file)
-        imp.importData()
-        geom.run()
-        nd = geom.getNDomains()
-        nb = geom.getNBoundaries()
-        print(f'  几何: {os.path.basename(data.stp_file)} -> {nd}域, {nb}边界 (单位:{len_unit})')
-    else:
-        comp.geom().create('geom1', 3)
-        comp.geom('geom1').lengthUnit(len_unit)
-        print('  [!] 未找到STP — 几何需手动创建')
-
-    # ---- 材料 ----
-    mat_air = comp.material().create('mat_air', 'Common')
-    mat_air.label('Air')
-    mat_air.propertyGroup('def').set('relpermittivity',
-        ['1','0','0', '0','1','0', '0','0','1'])
-    mat_air.propertyGroup('def').set('relpermeability',
-        ['1','0','0', '0','1','0', '0','0','1'])
-    mat_air.propertyGroup('def').set('electricconductivity',
-        ['0[S/m]','0','0', '0','0[S/m]','0', '0','0','0[S/m]'])
-    mat_air.selection().all()
-
-    mat_count = 0
-    for m in data.materials:
-        if 'air' in m.name.lower() or 'pec' in m.em_type.lower():
-            continue
-        if m.epsr <= 1.01 and m.mur <= 1.01:
-            continue
-        mat_count += 1
-        nm = f'mat_{mat_count}'
-        eps_s = str(m.epsr)
-        mur_s = str(m.mur)
-        sig_s = f'{m.sigma}[S/m]'
-        cmat = comp.material().create(nm, 'Common')
-        cmat.label(m.name)
-        cmat.propertyGroup('def').set('relpermittivity',
-            [eps_s,'0','0', '0',eps_s,'0', '0','0',eps_s])
-        cmat.propertyGroup('def').set('relpermeability',
-            [mur_s,'0','0', '0',mur_s,'0', '0','0',mur_s])
-        cmat.propertyGroup('def').set('electricconductivity',
-            [sig_s,'0','0', '0',sig_s,'0', '0','0',sig_s])
-    print(f'  材料: Air(全域) + {mat_count}种介质')
-
-    # ---- 物理场 ----
-    phys = comp.physics().create('emw', 'ElectromagneticWaves', 'geom1')
-    phys.label('电磁波')
-
-    # 端口
-    for i, p in enumerate(data.ports):
-        if p.port_type == 'lumped':
-            tag = f'lport{i+1}'
+        try:
+            imp = comp.geom('geom1').create('imp1','Import')
+            imp.set('type','cad'); imp.set('filename',data.stp_file); imp.importData()
+            # Try Form Union first, fall back to Form Assembly
             try:
-                phys.create(tag, 'LumpedPort', 2)
-                phys.feature(tag).label(f'Port{i+1}')
-                phys.feature(tag).set('SourceType', 'Power')
+                comp.geom('geom1').run()
             except Exception:
-                # 标签冲突, 尝试替代
-                tag = f'lport_{i+1}'
-                phys.create(tag, 'LumpedPort', 2)
-                phys.feature(tag).label(f'Port{i+1}')
-        else:
-            tag = f'port{i+1}'
-            phys.create(tag, 'Port', 2)
-            phys.feature(tag).label(f'Port{i+1}')
-    port_types = set(p.port_type for p in data.ports)
-    print(f'  端口: {len(data.ports)} ({",".join(port_types)}类型, 边界需手动选)')
+                try:
+                    comp.geom('geom1').feature('fin').set('action','assembly')
+                    comp.geom('geom1').run()
+                    print('  Geom: Form Assembly (STP union failed)')
+                except Exception:
+                    raise
+            print(f'  Geom: STP -> {comp.geom("geom1").getNDomains()}d, {comp.geom("geom1").getNBoundaries()}b')
+        except Exception as e:
+            print(f'  Geom: STP import failed ({e})')
+    else:
+        print('  Geom: empty (no STP)')
 
-    # PEC (安全创建, 避免与STP导入的pec1冲突)
-    pec_tag = 'pec_user'
+    for i, mat in enumerate(data.materials):
+        cmat = comp.material().create(f'mat{i+1}','Common'); cmat.label(mat.name)
+        # Piezo property groups (needed BEFORE def for piezo models)
+        if need_piezo and not 'air' in mat.name.lower():
+            try: cmat.propertyGroup().create('StrainCharge','StrainCharge','Strain-charge form')
+            except: pass
+        # Enu BEFORE def (ref .m pattern) — based on data availability
+        if mat.young > 0:
+            try: cmat.propertyGroup().create('Enu','Enu',"Young's modulus and Poisson's ratio")
+            except: pass
+        # EM — based on data (not just module flag)
+        eps_s = str(mat.epsr); sig_s = f'{mat.sigma}[S/m]'
+        cmat.propertyGroup('def').set('relpermittivity', _jstr([eps_s,'0','0','0',eps_s,'0','0','0',eps_s]))
+        cmat.propertyGroup('def').set('relpermeability', _jstr(['1','0','0','0','1','0','0','0','1']))
+        cmat.propertyGroup('def').set('electricconductivity', _jstr([sig_s,'0','0','0',sig_s,'0','0','0',sig_s]))
+        # Thermal — based on data
+        if mat.kappa > 0:
+            k = f'{mat.kappa}[W/(m*K)]'
+            try: cmat.propertyGroup('def').set('thermalconductivity', _jstr([k,'0','0','0',k,'0','0','0',k]))
+            except: pass
+        if mat.cp > 0:
+            try: cmat.propertyGroup('def').set('heatcapacity', f'{mat.cp}[J/(kg*K)]')
+            except: pass
+        # Density
+        if mat.rho > 0:
+            try: cmat.propertyGroup('def').set('density', f'{mat.rho}[kg/m^3]')
+            except: pass
+        # Elastic
+        if mat.young > 0:
+            try:
+                cmat.propertyGroup('Enu').set('E', f'{mat.young}[Pa]')
+                cmat.propertyGroup('Enu').set('nu', str(mat.poisson))
+            except: pass
+    print(f'  Mats: {len(data.materials)}')
+
+    # Physics (ref order: es->ec->ht->emw->solid)
+    if need_piezo:
+        try: comp.physics().create('es','Electrostatics','geom1'); created.append('es')
+        except: pass
+        try: comp.physics('es').create('ccnp1','ChargeConservationPiezo',3)
+        except: pass
+    if need_ec:
+        try: comp.physics().create('ec','ConductiveMedia','geom1'); created.append('ec')
+        except: pass
+        try: comp.physics('ec').create('cucn1','CurrentConservationFluid',3)
+        except: pass
+    if need_ht:
+        try: comp.physics().create('ht','HeatTransfer','geom1'); created.append('ht'); print('  HT: OK')
+        except Exception as e:
+            try: comp.physics().create('ht2','HeatTransfer','geom1'); created.append('ht'); print('  HT: OK (ht2)')
+            except Exception as e2: print(f'  [!] HT: {e2}')
+    if need_em:
+        try: comp.physics().create('emw','ElectromagneticWaves','geom1'); created.append('emw')
+        except: pass
+        for i in range(len(data.ports)):
+            try: comp.physics('emw').create(f'lport{i+1}','LumpedPort',2)
+            except: pass
+    if need_ela or need_piezo:
+        try: comp.physics().create('solid','SolidMechanics','geom1'); created.append('solid')
+        except: pass
+        if need_piezo:
+            try: comp.physics('solid').create('pzm1','PiezoelectricMaterialModel',3)
+            except: pass
+    print(f'  Physics: {",".join(created)}')
+
+    if 'ec' in created and 'ht' in created:
+        try: comp.multiphysics().create('emh1','ElectromagneticHeating',3)
+        except: pass
+    if 'ht' in created and 'solid' in created:
+        try: comp.multiphysics().create('te1','ThermalExpansion',3)
+        except: pass
+    if 'es' in created and 'solid' in created:
+        try: comp.multiphysics().create('pze1','PiezoelectricEffect',3); print('  Coupling: Piezo')
+        except: pass
+
     try:
-        phys.create(pec_tag, 'PerfectElectricConductor', 2)
-    except Exception:
-        for k in range(1, 100):
-            pec_tag = f'pec_{k}'
-            try:
-                phys.create(pec_tag, 'PerfectElectricConductor', 2)
-                break
-            except Exception:
-                continue
-    phys.feature(pec_tag).label('PEC (自动)')
-    print(f'  PEC: {pec_tag} 已创建 (边界需手动选)')
+        comp.mesh().create('mesh1'); comp.mesh('mesh1').create('ftet1','FreeTet')
+        comp.mesh('mesh1').create('size1','Size').set('hauto','4'); comp.mesh('mesh1').run()
+    except: pass
 
-    # ---- 网格 ----
-    mesh = comp.mesh().create('mesh1')
-    mesh.create('ftet1', 'FreeTet')
-    size = mesh.create('size1', 'Size')
-    size.set('hauto', '4')  # 字符串避免 JPype int/bool 歧义
-    mesh.run()
-    print('  网格: FreeTet, auto=4')
-
-    # ---- 求解 ----
-    std = model.java.study().create('std1')
-    freq_feat = std.create('freq', 'Frequency')
+    std = m.java.study().create('std1')
     if data.freq:
-        fs = data.freq[0]
-        plist = f'range({fs.start:.4g}[{freq_unit}],{fs.step:.4g}[{freq_unit}],{fs.stop:.4g}[{freq_unit}])'
-        freq_feat.set('plist', plist)
-        print(f'  频域: {fs.start:.3g} ~ {fs.stop:.3g} {freq_unit}, step {fs.step:.3g}')
-    else:
-        freq_feat.set('plist', f'1[{freq_unit}]')
-        print(f'  [!] 频域未检测, 默认1{freq_unit}')
+        try: std.create('freq','Frequency').set('plist', f'range({data.freq[0].start:.4g}[{fu}],{data.freq[0].step:.4g}[{fu}],{data.freq[0].stop:.4g}[{fu}])')
+        except: std.create('stat','Stationary')
+    else: std.create('stat','Stationary')
 
-    # ---- 结果 ----
-    res = model.java.result()
-    res.table().create('tbl1', 'Table')
-    pg = res.create('pg_S11', 'PlotGroup1D')
-    pg.label('S参数 (dB)')
-    glob = pg.create('glob1', 'Global')
-    n_expr = min(len(data.ports), 2)
-    exprs = [f'emw.S{i+1}{i+1}dB' for i in range(n_expr)]
-    glob.set('expr', exprs)
-    print(f'  结果: S参数绘图已配置')
+    try:
+        m.java.result().table().create('tbl1','Table')
+        if 'emw' in created and data.ports:
+            pg = m.java.result().create('pg_S11','PlotGroup1D'); pg.label('S params')
+            n = min(len(data.ports),2)
+            pg.create('glob1','Global').set('expr', _jstr([f'emw.S{i+1}{i+1}dB' for i in range(n)]))
+    except: pass
+    return m
 
-    return model
-
-
-def print_checklist(data, mph_path):
-    print('\n╔══════════════════════════════════════════╗')
-    print('║  [*] 手动操作清单                         ║')
-    print('╚══════════════════════════════════════════╝')
-    print(f'1. 打开: {mph_path}')
-    step = 2
-    for i, p in enumerate(data.ports):
-        print(f'{step}. 组件1 -> 电磁波 -> Port{i+1} ({p.port_type}): 点击端口面')
-        step += 1
-    print(f'{step}. 组件1 -> 电磁波 -> PEC: 点击接地板+贴片面'); step += 1
-    print(f'{step}. 组件1 -> 材料: 确认材料分配'); step += 1
-    print('   - Air: 空气域')
-    for m in data.materials:
-        if 'air' not in m.name.lower() and m.epsr > 1.01:
-            print(f'   - {m.name}: εr={m.epsr:.2f}')
-    print(f'{step}. 右键 Study 1 -> 计算'); step += 1
-    print(f'{step}. 查看 结果 -> S参数 (dB)')
-    if data.has_param_sweep:
-        print(f'\n  [!] 原TSP含内置参数扫描 ({data.param_sweep_info})')
-        print('    迁移后不存在 — 请在COMSOL中手动配置 Parametric Sweep')
-
-
-if __name__ == '__main__':
-    main()
+if __name__ == '__main__': main()

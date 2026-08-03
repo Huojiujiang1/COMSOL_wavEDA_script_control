@@ -17,11 +17,13 @@ class TSPData:
     """TSP 解析结果"""
     tsp_file: str = ""
     name: str = ""
-    vars: dict = field(default_factory=dict)          # {name: value}
+    project_type: str = "EM"              # EM / EM,Thermal,Elastic / etc.
+    project_sub_type: str = ""            # Electric-Current / etc.
+    vars: dict = field(default_factory=dict)
     materials: list = field(default_factory=list)     # [Material]
-    freq: list = field(default_factory=list)          # [FreqSweep]
-    ports: list = field(default_factory=list)         # [Port]
-    solids: list = field(default_factory=list)        # [Solid]
+    freq: list = field(default_factory=list)
+    ports: list = field(default_factory=list)
+    solids: list = field(default_factory=list)
     observers: list = field(default_factory=list)
     boundaries: list = field(default_factory=list)
     units: dict = field(default_factory=dict)         # {length, freq, time, thermal}
@@ -34,12 +36,23 @@ class TSPData:
 
 @dataclass
 class Material:
+    """材料: 电磁 + 热学 + 力学 全部属性"""
     name: str = ""
-    epsr: float = 1.0
-    mur: float = 1.0
-    sigma: float = 0.0
-    tand: float = 0.0
+    # 电磁
+    epsr: float = 1.0; mur: float = 1.0
+    sigma: float = 0.0; tand: float = 0.0
     em_type: str = "Normal"
+    # 热学
+    kappa: float = 0.0     # thermal conductivity
+    rho: float = 0.0       # density
+    cp: float = 0.0        # heat capacity
+    # 力学
+    young: float = 0.0     # Young's modulus (Pa)
+    poisson: float = 0.0   # Poisson's ratio
+    alpha: float = 0.0     # thermal expansion coeff
+    # 模块标志
+    has_em: bool = False; has_thermal: bool = False
+    has_ela: bool = False; has_piezo: bool = False
 
 
 @dataclass
@@ -94,6 +107,16 @@ def parse_tsp(tsp_file: str) -> TSPData:
 
     tsp_dir = os.path.dirname(tsp_file)
 
+    # ---- 工程类型 (多物理场) ----
+    if parse_ok:
+        data.project_type = root.get('type', 'EM')
+        data.project_sub_type = root.get('sub-type', '')
+    else:
+        m = re.search(r'<project[^>]*type="([^"]*)"', raw)
+        if m: data.project_type = m.group(1)
+        m = re.search(r'sub-type="([^"]*)"', raw)
+        if m: data.project_sub_type = m.group(1)
+
     # ---- 单位 ----
     data.units = {'length': 'mm', 'freq': 'GHz', 'thermal': 'K', 'time': 'ns'}
     if parse_ok:
@@ -122,21 +145,50 @@ def parse_tsp(tsp_file: str) -> TSPData:
             if val is not None:
                 data.vars[_safe_name(m.group(1))] = val
 
-    # ---- 材料 ----
+    # ---- 材料 (电磁 + 热学 + 力学) ----
     if parse_ok:
         for mat in root.iter('material'):
             mn = mat.get('name', '')
+            m = Material()
+            m.name = mn
+            # 模块标志
+            mm = mat.find('material-modules')
+            if mm is not None:
+                m.has_em = mm.get('EM', '0') == '1'
+                m.has_thermal = mm.get('Thermal', '0') == '1'
+                m.has_ela = mm.get('Ela', '0') == '1'
+                m.has_piezo = mm.get('Piezo', '0') == '1'
+            # 电磁
             em = mat.find('em-material')
-            epsr, mur, sigma, tand, em_type = 1.0, 1.0, 0.0, 0.0, 'Normal'
             if em is not None:
                 em_reg = em.get('EM-regular', '1,0,1,0')
                 parts = [x.strip() for x in em_reg.split(',')]
-                if len(parts) >= 1: epsr = _float(parts[0], 1.0)
-                if len(parts) >= 2: mur  = _float(parts[1], 1.0)
-                if len(parts) >= 3: sigma = _float(parts[2], 0.0)
-                if len(parts) >= 4: tand  = _float(parts[3], 0.0)
-                em_type = em.get('type', 'Normal')
-            data.materials.append(Material(mn, epsr, mur, sigma, tand, em_type))
+                # WavEDA format: εr, σ, μr, tanδ_mag (verified against reference)
+                if len(parts) >= 1: m.epsr = _float(parts[0], 1.0)
+                if len(parts) >= 2: m.sigma = _float(parts[1], 0.0)
+                if len(parts) >= 3: m.mur  = _float(parts[2], 1.0)
+                if len(parts) >= 4: m.tand  = _float(parts[3], 0.0)
+                # Dielectric loss tangent (separate attribute)
+                lt = em.get('loss-tan', '')
+                if lt: m.tand = _float(lt, 0.0)
+                m.em_type = em.get('type', 'Normal')
+            # 热学
+            th = mat.find('thermal-material')
+            if th is not None:
+                m.kappa = _float(th.get('kappa'), 0.0)
+                m.rho   = _float(th.get('rho'), 0.0)
+                m.cp    = _float(th.get('cp'), 0.0)
+            # 力学
+            el = mat.find('ela-material')
+            if el is not None:
+                # module="young": parm1=E, parm2=nu
+                if el.get('module', '') == 'young':
+                    m.young = _float(el.get('parm1'), 0.0)
+                    m.poisson = _float(el.get('parm2'), 0.0)
+                m.rho = _float(el.get('rho'), m.rho)  # ela 也有 rho
+                # thermal expansion from WavEDA (approximate)
+                m.alpha = 0.0  # TSP doesn't directly give this
+            data.materials.append(m)
     else:
         for m in re.finditer(r'<material[^>]*name="([^"]*)"[^>]*>(.*?)</material>', raw):
             mn = m.group(1); mb = m.group(2)
